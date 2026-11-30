@@ -50,4 +50,3 @@ set_env() {
 }
 
 main "$@"
-exit

@@ -89,6 +89,26 @@ jobs:
         if: steps.check.outputs.state != 'running'
         run: echo "サーバーが停止中のため、更新をスキップします。次の起動時に最新になります。"
 
+      # EC2が running でも、SSMエージェントの登録が済むまでは send-command が失敗する。
+      # そのため、登録が済む(PingStatus が Online になる)まで待つ
+      - name: Wait until SSM agent is online
+        if: steps.check.outputs.state == 'running'
+        env:
+          INSTANCE_ID: ${{ steps.check.outputs.id }}
+        run: |
+          for i in $(seq 1 10); do
+            PING=$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+              --query "InstanceInformationList[0].PingStatus" --output text)
+            echo "attempt $i: PingStatus=$PING"
+            if [ "$PING" = "Online" ]; then
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "SSMエージェントが5分以内にOnlineにならなかったため、更新を中止します。" >&2
+          exit 1
+
       - name: Deploy through SSM
         if: steps.check.outputs.state == 'running'
         env:
