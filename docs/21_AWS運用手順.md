@@ -1,307 +1,302 @@
-# 問い合わせ管理アプリ (inquiry-management)
+# AWS運用手順
 
-情報システム課が、社内各部署から受けた問い合わせを記録・管理するためのWebアプリです。
-問い合わせ・調査・対応の経過を一元管理し、「あの件、どうなった?」を探しやすくすることを目指しています。
+AWS(東京リージョン)への構築、日常の運用、DBのバックアップと復元、既知の制約をまとめた手順書です。全体構成と設計判断は、[README](../README.md) を参照してください。
 
-> 個人開発のポートフォリオです。画面や設計書は、すべてダミーデータを前提にしています。
+## 目次
 
-## このポートフォリオで示したいこと
+1. [前提](#1-前提)
+2. [構築](#2-構築)
+3. [日常の運用](#3-日常の運用)
+4. [DBのバックアップと復元](#4-dbのバックアップと復元)
+5. [既知の制約](#5-既知の制約)
 
-- **業務の分析から設計まで**: 現職のシステムをモデルにせず、業務分析からゼロで、要件定義・業務フロー・DB・画面・API・テストの設計書を整備しました。
-- **AWSでの運用まで一人で**: Terraform(IaC)、GitHub Actions(CI/CD)、バックアップと復旧の検証までを実施しました。
-- **「更新と復旧を続けられること」を設計の中心に**: 作って終わりにせず、人の注意力や手作業に頼らない構成を目指しました。確認できたこと・できていないことは、本文に区別して書いています。
+---
 
-## 作った背景
+## 1. 前提
 
-情報システム課には、似たような問い合わせが何度も届きます。
-担当者が覚えていれば、同じ答えを繰り返すだけで済みますが、それも手間です。覚えていなければ、毎回調べ直す手間が加わります。
+### 1.1 構成の要点
 
-このアプリは、問い合わせへの回答・調査・対応を記録し、あとから活かせるようにするために作りました。
+- EC2(Amazon Linux 2023)1台に、Docker Composeで `web`(Caddy)、`backend`(FastAPI)、`db`(PostgreSQL)を動かします。
+- 使うときだけEC2を起動する運用です。起動から3時間後に、自動で停止します(止め忘れによる課金を防ぐため)。
+- 起動のたびにIPアドレスが変わるため、DuckDNS(無料のDDNS)へ、起動時に新しいIPを通知します。
+- 管理接続とデプロイは、SSHではなくSSM(Session Manager / Run Command)で行います。22番ポートの受信は許可していません。
 
-題材は、現職で使っている既存システムをモデルにせず、業務分析からゼロで考えられるものを選びました。
-単純なCRUDにとどまらず、複数のテーブルが関わり、レコードの状態が変わっていく業務を扱うことで、設計の練習にもなると考えました。
+### 1.2 必要なもの
 
-## 画面
-
-![調査詳細](docs/images/201investigation-detail.png)
-*調査と、紐づく問い合わせごとの状況を、一画面で確認できます。*
-
-![問い合わせ一覧](docs/images/102inquiry-list.png)
-*情シス職員の一覧。新着と、自分が対応する問い合わせが、最初に表示されます。*
-
-<details>
-<summary>その他の画面</summary>
-
-![問い合わせ詳細](docs/images/101inquiry-detail.png)
-*問い合わせの確認・登録・編集*
-
-![調査一覧](docs/images/202investigation-list.png)
-*調査の検索・一覧表示*
-
-![ログイン](docs/images/401login.png)
-*職員番号とパスワードで認証*
-
-</details>
-
-| 画面ID | 画面名 | 内容 |
-|---|---|---|
-| 101 | 問い合わせ詳細 | 問い合わせの確認・登録・編集 |
-| 102 | 問い合わせ一覧・検索 | 問い合わせの検索・一覧表示・一括操作 |
-| 201 | 調査詳細 | 調査と、関連する問い合わせごとの調査状況の確認・操作 |
-| 202 | 調査一覧・検索 | 調査の検索・一覧表示 |
-| 401 | ログイン | 利用者の認証 |
-
-## 主な機能
-
-**問い合わせ対応を記録する**
-
-- **問い合わせの登録・管理**: 受付経路、分類、緊急度、受付時の処理などを記録します。問い合わせ者が異動しても、どこからの問い合わせか分かるよう、問い合わせ当時の所属も保持します。
-- **担当者の管理**: 受付担当者と対応担当者を記録し、受付から対応完了までを追跡します。
-- **調査の管理**: 原因・仮説、情シス側の対応、問い合わせ者側に必要な対応、次回更新予定などを記録します。
-- **問い合わせと調査の紐付け(多対多)**: 同じ時期に似た問い合わせが重なることや、1件の問い合わせに複数の調査が必要なことがあるため、多対多の関係にしています。
-
-**問い合わせ者とのやり取りを、システム上で完結させる**
-
-- 問い合わせた一般職員も、対応の進捗を自分で確認でき、調査へのリアクション(OK/NG)をシステム上で返せます。情シス職員が折り返し連絡する手間が要りません。
-
-**情報共有と、見たい情報が先に見える画面**
-
-- 問い合わせも調査も、一般職員を含む全職員が、すべてのレコードを参照できます。ログインしていない外部の人は、参照できません。
-- 一覧画面の初期表示は、利用者ごとに切り替えます。
-  - 情シス職員: 新着の問い合わせと、自分が対応すべき問い合わせ
-  - 一般職員: 自分の問い合わせ
-
-## 設計で意識したこと
-
-### 「問い合わせ」と「調査」に分け、事実だけを記録する
-
-当初は、よくある問題とそれへの回答をまとめる「問題」テーブルを設けて、システム上のFAQにすることを考えました。
-しかし、問い合わせは一件ごとに少しずつ違います。この問い合わせを既存の問題に紐づけるのか、新しい問題を作るのかは、担当者の解釈に依存します。「問題の1レコードとは何か」を定義できず、行き詰まりました。
-
-そこで、解釈を必要としない「問い合わせ」と「調査」という、事実を淡々と記録する構成にしました。
-知識が蓄積しない最大の原因は「記録を残さないこと」なので、担当者が解釈で迷わないこと、気軽に記録できることを最優先にしました。
-
-### 認証と権限
-
-- **ログイン**: 職員番号とパスワードで認証します。パスワードは、総当たり攻撃に強い Argon2 でハッシュ化して保存します。
-- **セッション**: ログイン後のセッションIDは、SHA-256 のハッシュで保存します。無操作期限と絶対有効期限を設けています。
-- **権限チェック**: 担当者のみ可能な操作は、画面の制御だけでなく、API側でも権限をチェックしています。
-
-### 安全に使い続けられること
-
-- 秘密情報(DBパスワード、DuckDNSのトークン)は環境変数ファイルで管理し、リポジトリには含めない。公開しているデータはダミーのみ
-- 開発用スクリプトは、接続先DBや実行環境を確認してから動き、何度実行しても安全
-- `config.py` が、環境名とDB名の組み合わせを検証するため、本番の設定で開発用のDBに接続することはない
-
-## 技術スタック
-
-| 領域 | 技術 |
+| 必要なもの | 用途 |
 |---|---|
-| バックエンド | Python / FastAPI |
-| データベース | PostgreSQL(マイグレーション: dbmate) |
-| フロントエンド | React / TypeScript |
-| テスト | pytest(API) / Playwright(E2E) |
-| 実行環境 | Docker / Docker Compose、Caddy(HTTPS終端・リバースプロキシ) |
-| CI | GitHub Actions(pytest / ESLint / 型チェックとビルド / Playwright) |
-| CD | GitHub Actions(OIDC認証、ECRへイメージ保存、SSMでサーバー更新) |
-| インフラ | AWS(EC2、ECR、IAM、S3、SSM、Budgets)、Terraform |
+| AWSアカウントと、管理用のIAMユーザー | Terraformの実行、コンソール操作。ルートユーザーは日常的に使わず、MFAを設定する |
+| DuckDNSのアカウント、サブドメイン、トークン | EC2のIPを、固定の名前で引けるようにする |
+| このリポジトリのGitHubアカウント | CI/CD(GitHub Actions) |
 
-選定の観点: 設計から運用まで一貫して経験することを優先し、業務システムの開発で採用例の多いPython・PostgreSQL・Reactを組み合わせました。
+### 1.3 秘密情報の扱い
 
-## AWSでの運用
-
-AWS(東京リージョン)のEC2に、Docker Composeでデプロイしています。使うときだけ起動する運用で、停止中はコンピューターの料金がかかりません。起動から3時間後に自動で停止します(止め忘れによる課金を防ぐため)。
-
-### 全体構成
-
-```mermaid
-flowchart TB
-  subgraph GH[GitHub]
-    PUSH[main へ push]
-    CI[CI: テスト]
-    CD[Deploy: ビルドと保存]
-    PUSH --> CI --> CD
-  end
-
-  subgraph AWS[AWS 東京リージョン]
-    ECR[(ECR<br/>backend / web)]
-    subgraph EC2[EC2 t3.small]
-      SCRIPT[deploy.sh]
-      BOOT[systemd 起動時の処理<br/>DNS更新 / デプロイ]
-      BACKUP[backup.sh<br/>手動実行]
-      subgraph DC[Docker Compose]
-        WEB[web: Caddy<br/>静的ファイル配信 / api を中継]
-        BE[backend: FastAPI]
-        DB[(db: PostgreSQL)]
-      end
-      SCRIPT --> DC
-    end
-    SSM[SSM]
-    S3B[(S3 バックアップ用)]
-  end
-
-  DNS[DuckDNS]
-  USER[ブラウザ]
-
-  CD -->|OIDC で認証して<br/>イメージを保存| ECR
-  CD -->|EC2 が起動中なら<br/>更新を指示| SSM
-  SSM -->|deploy.sh を実行| SCRIPT
-  ECR -->|イメージを取得| SCRIPT
-  BOOT -.->|起動のたびに<br/>IPを登録| DNS
-  BOOT -.->|起動時に<br/>deploy.sh を実行| SCRIPT
-  BACKUP -.->|pg_dump を保存| S3B
-  USER -->|HTTPS 443| WEB
-  WEB -->|/api/*| BE --> DB
-```
-
-- 実線の矢印は通常の流れ、点線は起動時または手動で動く処理です。
-- 外部からの受信は80番と443番だけです。SSH(22番)は閉じ、管理接続はSSMのSession Managerで行います。
-- 画面とAPIを同じ入口(同じURL)で配信しているため、CORSの設定に依存せず、APIの宛先もビルド時に固定する必要がありません。
-
-### 自動デプロイ(CD)
-
-`main` にプッシュすると、テスト、イメージの作成、サーバーの更新までが自動で実行されます。
-
-```mermaid
-flowchart TD
-  A[main へ push] --> B[CI: テスト]
-  B -->|成功| C[Deploy: イメージをビルド]
-  C --> D[ECR に保存<br/>コミットSHA と latest のタグ]
-  D --> E{EC2 は起動中?}
-  E -->|はい| W[SSM の登録完了を待つ<br/>最大5分]
-  W --> F[SSM で deploy.sh を実行]
-  E -->|いいえ| G[何もしない]
-  F --> H[ECR から取得して<br/>コンテナを更新]
-  G -.->|次の起動時| I[inquiry-deploy が<br/>deploy.sh を実行]
-  I --> H
-```
-
-| 設計判断 | 理由 |
-|---|---|
-| OIDC で AWS に認証する | アクセスキーを発行・保管しない。ロールは、このリポジトリの `main` ブランチからだけ引き受けられる(信頼ポリシーの `sub` 条件で完全一致) |
-| イメージをECRに保存し、EC2では取得だけ行う | サーバー上でビルドしないので、t3.small の負荷とディスクを節約できる。CIを通ったイメージが、そのまま動く |
-| コミットSHAをタグにする | どの版かが分かる。タグを戻せば、ロールバックできる |
-| SSM でサーバーに更新を指示する | SSH の鍵を GitHub に渡さずに、サーバーでコマンドを実行できる |
-| 停止中は何もせず、起動時に追いつく | 使うときだけ起動する運用のため。起動のたびに、`deploy.sh` が最新のイメージを取得する |
-| 更新の手順を `deploy.sh` に集約する | 手動、起動時、Actions の3つの経路が、同じ手順になる。`flock` で同時実行も防ぐ |
-| `--provenance=false` でビルドする | 来歴データが別イメージとして保存され、1回のpushでECRのイメージが複数増えた。ライフサイクルポリシー(最新5件)を早く使い切ったため、付けて解消した(ECRの画面で確認済み) |
-| DBは `pg_dump` の custom 形式で、別のS3バケットへ保存する | 圧縮され、`pg_restore --list` で復元せずに破損を検査できる。バケットは状態ファイル用と分け、権限と保持期間を独立させた |
-| バックアップ用バケットは Terraform で作り、バージョニングを有効にする | 公開ブロック、暗号化、30日の期限切れをコードとして残すため。同じキーに上書きされても旧版が残る |
-| EC2のロールに、バックアップの削除権限を付けない | EC2が侵害されても、バックアップを消されない。古いものは、バケットのライフサイクルが消す |
-
-### 検討して選ばなかったもの
-
-| 選択肢 | 選ばなかった理由 | 採用する条件 |
-|---|---|---|
-| RDS | 停止できるのは連続7日間までで、超えると自動的に再起動され、時間課金が始まる。使うときだけ起動する運用と相性が悪い。DBは約8MBで、コンテナで足りる | バックアップや障害対応の手間を減らしたいとき。常時稼働する本番 |
-| ALB | サーバーが1台のため、振り分けが不要。HTTPS終端とパスの振り分けは、Caddyで足りている。起動している間、時間課金がかかる | 複数台で運用するとき。無停止で入れ替えたいとき |
-| ECS | 1台のEC2とDocker Composeで足りる。再起動は `restart` 設定、更新は `deploy.sh` が担っている | 複数台、自動復旧、無停止の入れ替えが必要なとき |
-| Elastic IP | 停止中も確保した分の料金がかかり、使うときだけ起動する運用に合わない。IPの変動は、DuckDNSの起動時通知で吸収した | 常時稼働し、固定IPが必要なとき |
-
-### セキュリティ面で意識したこと
-
-- **管理者アカウント**: 管理用のIAMユーザーを作り、ルートユーザーとIAMユーザーの両方に多要素認証(MFA)を設定
-- **コスト**: AWS Budgets で予算の通知を設定
-- **認証**: GitHub Actions はアクセスキーを使わず、OIDC で一時的な認証情報を受け取る
-- **IAMは用途ごとに分離し、必要な範囲に絞る**
-  - EC2のロール: ECR 2リポジトリからの取得 / SSMの管理対象になる権限(AWS管理ポリシー) / バックアップ用バケットの `db/` 配下への書き込みと読み取り(削除は許可しない)
-  - GitHub Actionsのロール: ECR 2リポジトリへの保存 / このEC2へのSSMコマンド送信(シェル実行ドキュメントに限定) / 状態確認と結果取得(リソース指定できない権限のため `*`)
-- **EC2のメタデータ**: トークンを必須にする(IMDSv2)
-- **SSH**: 使わない(22番の受信を許可せず、更新はSSMで行う)
-
-## インフラのコード化(Terraform)
-
-EC2、ECR、IAM、GitHub OIDC、バックアップ用S3は、Terraformで構築しています(`infra/`)。コードにしたことで、同じ環境を何度でも作り直せます。状態ファイルはS3に保存し(バージョニング有効、公開ブロック、`use_lockfile` で同時実行を防止)、実行はAWS CloudShellから行います(アクセスキーを発行しないため)。
+次の2つのファイルは、秘密情報を含むため、**サーバー上で手作業で作ります**。コードにも、Terraformの状態ファイルにも残さない、という意図的な設計です。
 
 | ファイル | 内容 |
 |---|---|
-| `main.tf` | セキュリティグループ(80・443のみ)、EC2(t3.small、IMDSv2必須) |
-| `ecr.tf` | ECRリポジトリ(脆弱性スキャン有効、最新5件を残す) |
-| `iam.tf` | EC2用のIAMロールとポリシー |
-| `github_oidc.tf` | GitHub OIDCプロバイダ、Actions用のIAMロールとポリシー |
-| `s3_backup.tf` | バックアップ用バケット(公開ブロック、暗号化、バージョニング、30日で期限切れ) |
-| `backend.tf` | 状態ファイルの保存先(S3) |
-| `user_data.sh.tftpl` | EC2の初回起動時の設定(Docker導入、自動停止、DNS更新、起動時デプロイの登録) |
+| `/home/ec2-user/inquiry-management/.env.docker` | DBのパスワード、サイトのドメイン、ECRのレジストリ |
+| `/etc/duckdns.env` | DuckDNSのサブドメイン名とトークン |
 
-詳細な手順と、サーバー構築後の手作業は、[AWS運用手順](docs/21_AWS運用手順.md) にまとめています。
+---
 
-## 検証したこと・していないこと
+## 2. 構築
 
-### 検証したこと
+### 2.1 全体の流れ
 
-- EC2を作り直し(`terraform apply -replace`)、`user_data` と手作業(秘密ファイル2つ、DNS更新の実行、マイグレーション、アカウント登録)だけで、環境を再現できた(2026年11月)
-- S3のダンプから別DB(`restore_test`)へ復元でき、全7テーブルの行数が本番と一致した。問い合わせテーブルは内容のハッシュ(md5)も一致した(日本語の文字列を含む)
-- 起動のたびに、DuckDNSの更新と最新イメージへの追従が自動で動いた(複数回の起動で確認)
+| 順 | 作業 | 実行する場所 |
+|---|---|---|
+| 1 | Terraformの状態用S3バケットを作る(最初に1回だけ) | CloudShell |
+| 2 | Terraformで、AWSのインフラを作る | CloudShell |
+| 3 | GitHubに、Actions用の設定を入れる | GitHub |
+| 4 | ECRにイメージを作る(`main` へのpushでActionsを動かす) | GitHub |
+| 5 | EC2に、秘密情報のファイルを置き、アプリを起動する | EC2(Session Manager) |
 
-### 検証していないこと
+### 2.2 状態用S3バケットを作る(最初に1回だけ)
+
+Terraformの状態ファイル(`terraform.tfstate`)は、S3に保存します。状態を預けるバケットは、Terraformでは作れません(保存先が先にないと、Terraform自体が動かないため)。そのため、最初に一度だけ、AWS CloudShellで次を実行します。
+
+バケット名は世界で1つだけの名前にする必要があるので、ランダムな文字列を付けます。
+
+```bash
+BUCKET=inquiry-tfstate-$(openssl rand -hex 4)
+echo $BUCKET   # 作成したバケット名を控える(次の手順で使う)
+
+# バケットの作成(東京リージョン)
+aws s3api create-bucket --bucket $BUCKET --region ap-northeast-1 \
+  --create-bucket-configuration LocationConstraint=ap-northeast-1
+
+# パブリックアクセスをすべてブロックする
+aws s3api put-public-access-block --bucket $BUCKET \
+  --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+
+# バージョニングを有効にする(上書きしても、過去の版が残る)
+aws s3api put-bucket-versioning --bucket $BUCKET \
+  --versioning-configuration Status=Enabled
+```
+
+作成したバケット名は、`infra/backend.tf` の `bucket` に書き、コミットしてpushします。
+
+- このバケットは **Terraformの管理外**です。そのため、`terraform destroy` を実行しても削除されません。
+- 同時に実行しても状態が壊れないよう、`use_lockfile` を使っています。
+
+### 2.3 Terraformでインフラを作る
+
+Terraformは、AWS CloudShell(ブラウザ上のターミナル)から実行します。CloudShellは、ログイン中のIAMユーザーの権限で動くため、アクセスキーを発行する必要がありません。
+
+コードの編集は、手元のPCで行い、GitHubにpushします。**CloudShellでは、取得して実行するだけ**です(GitHubやAWS上のコードを、直接編集しない運用です)。
+
+```bash
+git clone https://github.com/tarny778/inquiry-management.git ~/repo
+cd ~/repo/infra
+terraform init     # 状態の保存先(S3)に接続し、必要な部品を取得する
+terraform plan     # 何を作る(変える・消す)予定かを表示する。何も変更しない
+terraform apply    # 実際に作る
+```
+
+- `apply` の前に、`plan` の内容を必ず確認します。
+- SSH鍵の登録や、自分のIPアドレスの指定は不要です。
+- 作られるリソースの一覧は、[README](../README.md) の「インフラのコード化」を参照してください。
+
+#### `user_data` が、EC2の初回起動時にやること
+
+| 作業 | 補足 |
+|---|---|
+| Docker、Git、Docker Compose、buildx のインストール | |
+| アプリのリポジトリを `/home/ec2-user/inquiry-management` に取得する | |
+| 起動から一定時間(初期値は180分)後に、自動で停止する設定 | `auto-shutdown.service`(起動時に有効) |
+| DuckDNSのドメインを新しいIPに更新する仕組み | `duckdns-update.service`。**`/etc/duckdns.env` があるときだけ動く** |
+| 起動のたびに最新のイメージに更新する仕組み | `inquiry-deploy.service`。`scripts/deploy.sh` を実行する |
+
+> `user_data` は、**初回起動時にしか実行されません**。さらに、`main.tf` の `ignore_changes` に `user_data` を入れているため、`user_data.sh.tftpl` を編集しても `plan` に差分が出ず、稼働中のEC2は置き換わりません。変更は、次にEC2を作り直したときに、初めて反映されます。
+>
+> 初回起動の時点では、`duckdns-update.service` と `inquiry-deploy.service` は「次回の起動から動くように登録(`enable`)」されるだけで、その場では実行されません。そのため、初回構築では、下記2.6のとおり、DNS更新を手動で実行します。
+
+### 2.4 GitHubの設定
+
+GitHub Actionsが動くために、リポジトリに次の設定が必要です。
+
+| 種類 | 名前 | 内容 |
+|---|---|---|
+| Actions の Variables | `AWS_ROLE_ARN` | GitHub Actions用のIAMロール(`inquiry-github-actions`)のARN |
+| Actions の Secrets | `E2E_TEST_PASSWORD` | CIのE2Eテストで使うアカウントのパスワード |
+
+- ロールの引き受けは、**このリポジトリの `main` ブランチからだけ**に限定しています(`infra/github_oidc.tf` の `github_oidc_subject`)。別のリポジトリで構築するときは、この値を、そのリポジトリのものに変える必要があります。
+
+### 2.5 ECRにイメージを作る
+
+ECRにイメージが1つもない状態では、サーバーでの `deploy.sh` の `pull` が失敗します(取得先がないため)。サーバーを起動する前に、`main` へpushして、ActionsのCI、Deployを成功させ、ECRにイメージを作っておきます。EC2が停止中、または未起動の場合、Deployの「サーバーの更新」はスキップされます。
+
+### 2.6 EC2の初期設定(Session Managerで接続)
+
+AWSマネジメントコンソールからEC2を選択し、Session Managerで接続します。入ったあと、`sudo -iu ec2-user` で `ec2-user` に切り替えます。
+
+#### 順序の考え方
+
+守る必要があるのは、次の2点です。
+
+- **`cloud-init` の完了後に作業を始める。** リポジトリの取得と、サービスの登録が、`user_data` で行われるため。
+- **DNS更新(手順2)は、`deploy.sh`(手順4)より前に行う。** `deploy.sh` がCaddyを起動すると、Let's Encryptが証明書を取得しに来る。そのとき、ドメインが今のEC2のIPを指している必要があるため。
+
+`.env.docker` と `/etc/duckdns.env` は、互いを参照しないので、作る順序は問いません(`deploy.sh` の実行前に、両方揃っていればよい)。
+
+#### 手順
+
+**1. `cloud-init` の完了を待つ**
+
+```bash
+sudo cloud-init status --wait
+```
+
+**2. `/etc/duckdns.env` を作り、DNS更新を実行する**
+
+値だけを書きます(`<` `>` は付けない。シェルが読み込むファイルのため)。
+
+```bash
+sudo tee /etc/duckdns.env > /dev/null <<'EOF'
+DUCKDNS_DOMAIN=サブドメイン名
+DUCKDNS_TOKEN=トークン
+EOF
+sudo chmod 600 /etc/duckdns.env
+
+# DNS更新を実行する(初回は、起動時に自動実行されていないため、手動で行う)
+sudo systemctl start duckdns-update.service
+sudo journalctl -u duckdns-update.service --no-pager -n 5   # OK と出れば成功
+```
+
+- `DUCKDNS_DOMAIN` には、`.duckdns.org` を除いたサブドメイン名を書きます。
+- 2回目以降の起動では、`inquiry-deploy.service` が `duckdns-update.service` の後に動く設定のため、この手順は自動で行われます。
+
+**3. `.env.docker` を作る**
+
+```bash
+cd /home/ec2-user/inquiry-management
+cp .env.docker.example .env.docker   # 例ファイルがある場合
+```
+
+| 変数 | 内容 |
+|---|---|
+| `DOCKER_POSTGRES_PASSWORD` | DBのパスワード。`openssl rand -hex 16` で生成する。英数字だけにする(記号があると、URLとして読めなくなるため) |
+| `DATABASE_URL` | 上と同じパスワードを含む接続先 |
+| `SITE_ADDRESS` | DuckDNSのドメイン(例: `サブドメイン名.duckdns.org`) |
+| `ECR_REGISTRY` | `<アカウントID>.dkr.ecr.ap-northeast-1.amazonaws.com` |
+
+- 値だけを書きます(`<` `>` は付けない)。
+- `.env.docker` は、Gitの管理外です。
+
+**4. `deploy.sh` を実行する**
+
+```bash
+bash scripts/deploy.sh
+```
+
+ECRにログインし、イメージを取得して、コンテナを起動します。最後に `deploy OK` と出れば成功です。
+
+**5. マイグレーションとアカウント登録**
+
+```bash
+# テーブルを作る(dbmate をコンテナで実行。DBがなければ作成される)
+docker compose --env-file .env.docker -f compose.prod.yaml --profile tools run --rm migrate
+
+# デモ用のアカウントを登録する(パスワードの入力を求められる)
+docker compose --env-file .env.docker -f compose.prod.yaml exec backend python scripts/setup_demo_accounts.py
+```
+
+**6. 動作確認**
+
+ブラウザで `https://<サブドメイン名>.duckdns.org` を開き、ログインできることを確認します。
+
+---
+
+## 3. 日常の運用
+
+| やること | 内容 |
+|---|---|
+| 起動 | EC2を開始するだけです。起動時に、DNS更新(`duckdns-update`)、続いて `deploy.sh`(`inquiry-deploy`)が自動で動き、最新のイメージに更新されます |
+| 停止 | 起動から3時間後に、自動で停止します。手動で止めてもかまいません。**停止前にDBのバックアップを取ります**([4章](#4-dbのバックアップと復元)) |
+| デプロイ | `main` へのpushで自動実行されます。手動で行うときは、サーバーで `bash scripts/deploy.sh [タグ]` を実行します(タグを省略すると `latest`) |
+| ロールバック | イメージはコミットSHAでタグ付けされているため、`bash scripts/deploy.sh <コミットSHA>` で、その版に戻せます |
+| マイグレーション | 構築時と同じコマンドです(2.6の手順5) |
+| 管理接続 | Session Manager(SSHは使いません) |
+
+### デプロイの動き(Actions)
+
+1. CIが `main` で成功すると、Deployのworkflowが始まる。
+2. テストを通ったコミットを取得し、イメージをビルドして、ECRに保存する(コミットSHAと `latest` の2つのタグ)。
+3. EC2が `running` なら、SSMの登録が完了する(`PingStatus=Online`)まで最大5分待ち、SSM経由で `deploy.sh` を実行する。
+4. EC2が `running` 以外なら、更新をスキップする。次の起動時に、`inquiry-deploy` が最新のイメージに追いつく。
+
+---
+
+## 4. DBのバックアップと復元
+
+DBは、EC2上のDockerボリューム(`postgres_data`)にあるため、**EC2を作り直すと消えます**。そのため、`pg_dump` で取ったダンプをS3に保存します。
+
+- バックアップ用のバケットは、Terraform(`infra/s3_backup.tf`)で作成します。バージョニング、暗号化、公開ブロックを設定し、`db/` 配下は30日で期限切れになります。
+- EC2のロールには、バックアップの書き込みと読み取りだけを付け、**削除は許可していません**。上書きされた旧版を取得する権限(`s3:GetObjectVersion`)も付けていません。通常の復元には現行の版で足り、旧版が必要になる場面は稀なため、その作業は管理者が手動で行う方針です(権限を広げるリスクとの兼ね合い)。
+- バックアップは**手動実行**です(自動実行は未実装)。
+
+### 4.1 バックアップ(EC2で実行)
+
+```bash
+bash scripts/backup.sh <バックアップ用バケット名>
+```
+
+バケット名は、CloudShellで `terraform output backup_bucket_name` を実行すると分かります。保存先のキーは、`db/<UTC時刻>.dump` です。
+
+形式は `pg_dump` の custom 形式です。圧縮され、`pg_restore --list` で、復元せずに破損を検査できます。
+
+### 4.2 復元(EC2で実行)
+
+空のDBへ戻す想定です。次は、**本番DBに触れずに検証する手順**です。
+
+```bash
+compose=(docker compose --env-file .env.docker -f compose.prod.yaml)
+BUCKET=<バケット名>
+KEY=db/<戻したい時点>.dump
+
+aws s3 cp "s3://${BUCKET}/${KEY}" /tmp/restore.dump
+"${compose[@]}" exec -T db psql -U inquiry_app -d postgres -c 'CREATE DATABASE restore_test;'
+"${compose[@]}" exec -T db pg_restore -U inquiry_app -d restore_test --no-owner < /tmp/restore.dump
+```
+
+確認後は、`DROP DATABASE restore_test;` と `rm /tmp/restore.dump` で片付けます。
+
+### 4.3 検証した範囲
+
+- S3のダンプから、別DB(`restore_test`)へ復元できた
+- 全7テーブルの行数が、本番と一致した
+- 問い合わせテーブルは、内容のハッシュ(md5)も一致した(日本語の文字列を含む)
+
+### 4.4 検証していない範囲
 
 - 「調査」「問い合わせ調査」テーブルの内容の一致(件数のみ確認)
 - EC2を作り直した後の、新しいサーバーでの復元
 - 本番DBそのものへの上書き復元
-- SSMへの登録前(EC2の起動直後)にpushした場合の動作。待機ステップは追加したが、再現できず未確認
 
-## 既知の制約
+---
 
-主なものを挙げます。その他は[AWS運用手順](docs/21_AWS運用手順.md)の「既知の制約」にまとめています。
+## 5. 既知の制約
+
+作ってみて分かった弱点、設計上の限界です。**観測した事実**と、**設計から想定したこと**を区別して書いています。
 
 | 項目 | 内容 | 影響・今後 |
 |---|---|---|
-| DBのバックアップは手動実行 | `scripts/backup.sh` を手で実行する。自動実行は未実装 | 実行を忘れると、直近の変更が失われる。自動停止の前やEC2を作り直す前に実行する。自動化(systemd timer)は `user_data` の変更を伴うため、次回の作り直し時に入れる予定 |
-| 再構築後のEC2への復元は未検証 | 再構築後は、DBのデータと証明書が消える。DBは事前のバックアップから復元できる想定 | 上の「検証していないこと」を参照 |
-| ドメインに無料DDNS(DuckDNS)を使用 | 検証用の選択。EC2の起動ごとに変わるIPを、起動時の自動通知で追従させている。運営は個人で、可用性の保証はない。障害時は、名前解決とLet's Encryptの証明書取得に影響する | 検証・デモ用途では実害はない。本番では、独自ドメインとRoute 53(またはElastic IP)を想定 |
-
-## ローカルでの実行
-
-自分のPCで動かす手順、テスト(pytest / Playwright)の実行方法は、[ローカル実行手順](docs/20_ローカル実行手順.md)を参照してください。
-
-## ディレクトリ構成
-
-```
-.
-├── .github/workflows/   # GitHub Actions(CI、Deploy)
-├── db/                  # DB関連(マイグレーション)
-├── docs/                # 設計書・手順書
-├── frontend/            # React + TypeScript(E2Eテストは frontend/tests/)
-├── infra/               # Terraform(AWSのインフラ)
-├── routers/             # FastAPI ルーター
-├── schemas/             # リクエスト/レスポンスのスキーマ
-├── scripts/             # 補助スクリプト(アカウント登録、dbmate、デプロイ、バックアップ)
-├── sql/                 # SQL
-├── test/                # バックエンドのテスト(pytest)
-├── compose.yaml         # 開発用 Docker Compose
-├── compose.prod.yaml    # AWS用 Docker Compose
-├── Dockerfile           # 開発用
-├── Dockerfile.prod      # 本番用
-├── config.py            # 設定
-└── main.py              # FastAPI エントリポイント
-```
-
-## 設計書・手順書
-
-`docs/` に置いています。
-
-| ファイル | 内容 |
-|---|---|
-| `11_要件定義.md` | 要件定義 |
-| `12_業務フロー・状態遷移.md` | 業務フローと状態遷移 |
-| `13_データベース設計.md` | データベース設計 |
-| `14_画面設計.md` | 画面設計 |
-| `15_API設計.md` | API設計 |
-| `16_Playwrightテスト仕様書.md` | E2Eテストの仕様 |
-| `20_ローカル実行手順.md` | ローカルでの実行・テストの手順 |
-| `21_AWS運用手順.md` | AWSの構築・運用・バックアップ復元の手順、既知の制約 |
-
-## 今後の予定
-
-- [x] AWS での公開(EC2、Docker Compose、HTTPS)
-- [x] Terraform によるインフラのコード化(状態ファイルは S3 で管理)
-- [x] GitHub Actions による自動デプロイ(イメージはECRに保存し、SSMでサーバーを更新)
-- [x] SSHを開けない運用(Session Manager で管理接続・デプロイ)
-- [x] DBのバックアップ(S3)と、別DBへの復元の検証
-- [ ] DBバックアップの自動化(systemd timer)
-- [ ] サービスを分けた構成(マネージドDB、ロードバランサーなど)の検証
-- [ ] 記録の活用(将来構想): 蓄積した記録を定期的に(年1回など)出力し、生成AIの力を借りて、似た項目のまとめや意味づけを行い、汎用的なFAQとして整理する。FAQが充実すれば、一般職員は自分で調べられ、情シス職員も即答できるようになる
-
-## 作者
-
-tarny778 / [GitHub](https://github.com/tarny778)
+| DBのバックアップは手動実行 | `scripts/backup.sh` を手で実行する。自動実行は未実装 | 実行を忘れると、直近の変更が失われる。自動停止の前や、EC2を作り直す前に実行する。自動化(systemd timer)は、`user_data` の変更を伴うため、次回の作り直し時に入れる予定 |
+| バックアップは、ダンプを取った時点にしか戻せない | バックアップ間の変更は戻せない | 上と同じ |
+| バックアップの保管場所 | 同じAWSアカウント・同じリージョンにある | リージョン障害や、アカウントへの侵害には弱い。常時稼働の本番では、別リージョンやアカウントへのコピーを検討する |
+| 再構築後のEC2への復元は未検証 | 再構築すると、DBのデータと証明書は消える。DBは、事前に取ったバックアップから復元できる想定 | 4.4を参照 |
+| ドメインに無料DDNS(DuckDNS)を使用 | 検証用の選択。無料で、EC2の起動ごとに変わるIPを、起動時の自動通知で追従させている。運営は個人で、可用性の保証はない。DuckDNSの障害時は、名前解決とLet's Encryptの証明書取得に影響する | 検証・デモ用途では実害はない。本番運用では、独自ドメインとRoute 53(またはElastic IP)の利用を想定している |
+| 初回構築では、DNS更新を手動で実行する | `user_data` の時点では `/etc/duckdns.env` がなく、起動時のDNS更新は何もせず終わる | 2.6の手順2に含めている。2回目以降の起動では自動 |
+| 初回構築の手作業 | `.env.docker` と `/etc/duckdns.env` は、秘密情報のため、手で置く | 意図した設計(コードにも状態にも残さない) |
+| 再構築の手順 | `terraform apply -replace="aws_instance.this"` で、EC2を作り直して検証済み。`user_data` と手作業だけで、環境を再現できた | 作り直すと、DBのデータと証明書が消える |
+| `user_data` の変更 | 初回起動時にしか実行されず、`ignore_changes` で `plan` にも出ない。変更は、EC2を作り直したときに初めて反映される | コードと実機が食い違う。反映前のコードは一度も動かしていないため、作り直しのときに初めて不具合が出る恐れがある。そのため、変更は作り直しのときにまとめて行い、事前に手動のバックアップと復元を確認する。ずれは `plan` では検出できない |
+| OSのパッケージ更新は未実施 | AMIは、SSMのパブリックパラメーター(`al2023-ami-kernel-default-x86_64`)で、起動時の最新版を取得する。`ignore_changes` で更新を無視している。起動後は、初回のパッケージ導入以外に、OSの更新を行っていない(`dnf history` で確認、2026年12月) | 作り直すまで、起動時のAMIの版のまま。作り直しを前提とした運用にするには、バックアップの自動化と、新しいサーバーでの復元の検証が先に必要 |
+| `main` ブランチの保護は未設定 | ブランチ保護もRulesetも設定していない(一人開発のため)。`main` に入ったコードは、CIを通れば、そのままデプロイされる | `main` が乗っ取られると、悪意のあるコードが、正規の経路でサーバーに届く。直接pushの禁止やレビュー必須などを検討する |
+| 更新の順序(想定) | 連続してpushすると、CIの終了順が前後し、古いコミットのDeployが後から動く可能性がある。その場合、ECRの `latest` が古い版を指す、起動中のサーバーが古い版に更新される、といったことが起こりうる。GitHub Actionsには、複数のworkflowやジョブ全体を、push順に実行する仕組みがない。**コードから読み取った理論上の可能性で、実際には観測していない** | 対処案: Deployの冒頭で、自分のコミットが `main` の先頭かを確認し、違えばスキップする(実行順に依存しない設計) |
+| Terraformの実行者の権限 | 実行者(IAMユーザー)は、グループ経由で `AdministratorAccess` を持つ | 構築時の権限は広く、実行時のロール(EC2、Actions)とは別。本番では、Terraform専用のロールに絞ることを検討する |
+| IMDSのホップ数 | `http_tokens = "required"`(IMDSv2必須)はTerraformで指定している。ホップ数は指定しておらず、AL2023のAMIの既定値(2)のまま。コンテナの中からも、メタデータに届くことを実機で確認した(2026年12月) | コンテナはAWSのAPIを使っていない(コードと依存関係を検索して確認)ため、`http_put_response_hop_limit = 1` に絞る余地がある |
+| 起動時は `latest` で動く | 起動時の更新は、ECRの `latest` タグを取得するため、どのコミットで動いているかが `.env.docker` から分からない | 動作には影響しない。ECRの `latest` が指すコミットを調べる形に改良できる |
+| 起動直後のpush(想定) | 起動直後、SSMへの登録が済む前にpushすると、更新の指示が失敗する可能性がある。**設計上の想定で、実際の失敗は観測していない**。登録完了(`PingStatus=Online`)を最大5分待つステップを追加した。通常ケースでの動作は確認済み。登録前の状態は、再現を試みたが再現できず、未確認 | 待機が5分を超えると、更新ジョブは失敗する。その場合も、起動時の `inquiry-deploy` が最新に追いつく |
+| 起動処理中(`pending`)のpush | 状態が `pending` のときは、待機せずスキップされる | 起動時の `inquiry-deploy` に任される。完全に塞ぐなら、`pending` も待つ対象にする |
+| SSMのコマンド実行権限 | GitHub Actionsのロールは、`AWS-RunShellScript` で、このEC2に任意のシェルコマンドを送れる | 実際の防御線は、ロールを引き受けられる条件(`main` ブランチからだけ)。改良案として、`deploy.sh` だけを実行するカスタムSSMドキュメントに絞る方法がある |

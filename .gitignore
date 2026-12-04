@@ -3,3 +3,4 @@ __pycache__/
 .env*
 !.env*.example
 logs/
+docs/想定問答.md
